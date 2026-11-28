@@ -3,7 +3,14 @@
 #include "platform/win32/sl_win32window.hpp"
 #include "core/api/vulkan/vk_types.hpp"
 #include <algorithm>
+#include <cstring>
 #include <set>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+    #include <vulkan/vulkan_win32.h>
+#endif
 
 // Global Starlight internal state
 static slInstance_t g_starlightInstance{};
@@ -59,6 +66,110 @@ static bool DispatchNativeEvent(
         &event,
         g_starlightInstance.eventUserData
     );
+}
+
+// Vulkan translation helpers
+
+static VkFormat ToVkFormat(slSurfaceFormat format) {
+    switch (format) {
+        case SL_SURFACE_FORMAT_RGBA8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
+        case SL_SURFACE_FORMAT_BGRA8_UNORM:
+        default:                            return VK_FORMAT_B8G8R8A8_UNORM;
+    }
+}
+
+static slSurfaceFormat FromVkFormat(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UNORM ? SL_SURFACE_FORMAT_RGBA8_UNORM : SL_SURFACE_FORMAT_BGRA8_UNORM;
+}
+
+static VkColorSpaceKHR ToVkColorSpace(slColorSpace colorSpace) {
+    switch (colorSpace) {
+        case SL_COLOR_SPACE_SRGB_LINEAR:   return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        case SL_COLOR_SPACE_DISPLAY_P3:    return VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT;
+        case SL_COLOR_SPACE_HDR10_ST2084:  return VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        case SL_COLOR_SPACE_SCRGB_LINEAR:  return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        case SL_COLOR_SPACE_SRGB_NONLINEAR:
+        default:                           return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    }
+}
+
+static VkPresentModeKHR ToVkPresentMode(slPresentMode presentMode) {
+    // SL_PRESENT_MODE_TRIPLE_BUFFER and SL_PRESENT_MODE_MAILBOX share the same value.
+    if (presentMode == SL_PRESENT_MODE_IMMEDIATE) {
+        return VK_PRESENT_MODE_IMMEDIATE_KHR;
+    }
+    if (presentMode == SL_PRESENT_MODE_MAILBOX) {
+        return VK_PRESENT_MODE_MAILBOX_KHR;
+    }
+    return VK_PRESENT_MODE_FIFO_KHR;
+}
+
+// Resolves the Vulkan surface backing a window, or VK_NULL_HANDLE if the
+// window has no surface (e.g. a non-Vulkan window instance).
+static VkSurfaceKHR GetWindowVulkanSurface(slWindow window, VkInstance* pOutInstance = nullptr) {
+    if (pOutInstance) {
+        *pOutInstance = VK_NULL_HANDLE;
+    }
+
+    if (!window || !window->internalWindow) {
+        return VK_NULL_HANDLE;
+    }
+
+    slWindowSurface surface = window->internalWindow->GetSurfaceBuffer();
+    if (surface && surface->pSurfaceData) {
+        auto* vkSurfaceData = static_cast<VulkanSurfaceData*>(surface->pSurfaceData);
+        if (pOutInstance) {
+            *pOutInstance = vkSurfaceData->instance;
+        }
+        return vkSurfaceData->handle;
+    }
+
+    // Fall back to the surface tracked on the owning window instance.
+    if (!window->parentInstance) {
+        return VK_NULL_HANDLE;
+    }
+
+    auto* vkCtx = static_cast<vkWindowInstanceState*>(window->parentInstance->pApiContext);
+    if (!vkCtx) {
+        return VK_NULL_HANDLE;
+    }
+
+    if (pOutInstance) {
+        *pOutInstance = vkCtx->context.instance;
+    }
+    return vkCtx->surface.surface;
+}
+
+// Destroys the native Vulkan surface owned by a window. The CPU-side
+// slWindowSurface_t is owned by the window itself and is freed with it.
+static void ReleaseWindowSurface(slWindowInstance instance, starlight::Window* window) {
+    if (!window) {
+        return;
+    }
+
+    slWindowSurface surface = window->GetSurfaceBuffer();
+    if (!surface) {
+        return;
+    }
+
+    if (surface->pSurfaceData) {
+        auto* vkSurfaceData = static_cast<VulkanSurfaceData*>(surface->pSurfaceData);
+        if (vkSurfaceData->handle != VK_NULL_HANDLE && vkSurfaceData->instance != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(vkSurfaceData->instance, vkSurfaceData->handle, nullptr);
+        }
+        delete vkSurfaceData;
+        surface->pSurfaceData = nullptr;
+    }
+
+    surface->parentWindow = nullptr;
+
+    if (instance) {
+        auto* vkCtx = static_cast<vkWindowInstanceState*>(instance->pApiContext);
+        if (vkCtx && vkCtx->surface.parentWindow == window->GetPublicHandle()) {
+            vkCtx->surface.surface = VK_NULL_HANDLE;
+            vkCtx->surface.parentWindow = nullptr;
+        }
+    }
 }
 
 extern "C" {
@@ -127,6 +238,7 @@ SL_API slResult slCreateWindowInstance(const slWindowInstanceDesc* pDesc, slWind
     instance->width = pDesc->Width;
     instance->height = pDesc->Height;
     instance->resizableWindow = pDesc->ResizableWindow;
+    instance->selectedApi = pDesc->graphicsApi;
     instance->pApiContext = nullptr;
 
     if (pDesc->graphicsApi == SL_GRAPHICS_API_VULKAN) { // Vulkan enabled, initialize it.
@@ -142,14 +254,36 @@ SL_API slResult slCreateWindowInstance(const slWindowInstanceDesc* pDesc, slWind
 
         VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         createInfo.pApplicationInfo = &appInfo;
-        
-        if (pDesc->vk.IncludeStarlightWindowExtensions) {
-            // Do starlight default extensions here.
+
+        // Collect the application's requested extensions plus the ones Starlight
+        // needs to create a surface for the window system.
+        std::vector<const char*> extensions;
+        for (uint32_t i = 0; i < pDesc->vk.EnabledExtensionCount; ++i) {
+            if (pDesc->vk.ppEnabledExtensionNames && pDesc->vk.ppEnabledExtensionNames[i]) {
+                extensions.push_back(pDesc->vk.ppEnabledExtensionNames[i]);
+            }
         }
 
-        createInfo.enabledExtensionCount = pDesc->vk.EnabledExtensionCount;
+        if (pDesc->vk.IncludeStarlightWindowExtensions) {
+            extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+#if defined(_WIN32)
+            extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+#endif
+        }
+
+        // Remove duplicates while preserving order, since enabling an extension twice is invalid.
+        std::vector<const char*> uniqueExtensions;
+        std::set<std::string> seenExtensions;
+        for (const char* extension : extensions) {
+            if (seenExtensions.insert(extension).second) {
+                uniqueExtensions.push_back(extension);
+            }
+        }
+
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(uniqueExtensions.size());
+        createInfo.ppEnabledExtensionNames = uniqueExtensions.empty() ? nullptr : uniqueExtensions.data();
+
         createInfo.enabledLayerCount = pDesc->vk.EnabledLayerCount;
-        createInfo.ppEnabledExtensionNames = pDesc->vk.ppEnabledExtensionNames;
         createInfo.ppEnabledLayerNames = pDesc->vk.ppEnabledLayerNames;
 
         if (vkCreateInstance(&createInfo, nullptr, &vkCtx->context.instance) != VK_SUCCESS) {
@@ -166,13 +300,33 @@ SL_API slResult slCreateWindowInstance(const slWindowInstanceDesc* pDesc, slWind
 }
 
 SL_API void slDestroyWindowInstance(slWindowInstance instance) {
-    if (instance) {
-        auto it = std::find(g_starlightInstance.instances.begin(), g_starlightInstance.instances.end(), instance);
-        if (it != g_starlightInstance.instances.end()) {
-            g_starlightInstance.instances.erase(it);
-        }
-        delete instance;
+    if (!instance) {
+        return;
     }
+
+    // Release any surfaces still owned by live windows before tearing down the instance.
+    for (const auto& window : instance->windows) {
+        ReleaseWindowSurface(instance, window.get());
+    }
+    instance->windows.clear();
+
+    auto* vkCtx = static_cast<vkWindowInstanceState*>(instance->pApiContext);
+    if (vkCtx) {
+        if (vkCtx->context.instance != VK_NULL_HANDLE) {
+            vkDestroyInstance(vkCtx->context.instance, nullptr);
+            vkCtx->context.instance = VK_NULL_HANDLE;
+        }
+
+        delete vkCtx;
+        instance->pApiContext = nullptr;
+    }
+
+    auto it = std::find(g_starlightInstance.instances.begin(), g_starlightInstance.instances.end(), instance);
+    if (it != g_starlightInstance.instances.end()) {
+        g_starlightInstance.instances.erase(it);
+    }
+
+    delete instance;
 }
 
 SL_API slResult slCreateWindow(slWindowInstance instance, slLogicalDevice device, slWindow* pOutWindow, const slWindowSurfaceDesc* pSurfaceDesc) {
@@ -202,8 +356,9 @@ SL_API slResult slCreateWindow(slWindowInstance instance, slLogicalDevice device
         surface->colorSpace = pSurfaceDesc->RequestedColorSpace;
     }
 
+    // The native window takes ownership of the CPU-side surface descriptor; it
+    // is freed again by the window destructor.
     if (!nativeWindow->Initialize(desc, surface)) {
-        delete surface;
         return SL_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -212,6 +367,35 @@ SL_API slResult slCreateWindow(slWindowInstance instance, slLogicalDevice device
     windowHandle->parentInstance = instance;
     nativeWindow->SetPublicHandle(windowHandle);
 
+    // Create the native Vulkan surface for the window, if this instance owns a
+    // Vulkan context. The surface is what the logical device and swapchain bind to.
+    auto* vkCtx = static_cast<vkWindowInstanceState*>(instance->pApiContext);
+    if (surface && vkCtx && vkCtx->context.instance != VK_NULL_HANDLE) {
+        VkSurfaceKHR vkSurface = VK_NULL_HANDLE;
+#if defined(_WIN32)
+        vkSurface = starlight::CreateVulkanSurface(vkCtx->context.instance, nativeWindow->GetNativeHandle());
+#endif
+
+        if (vkSurface == VK_NULL_HANDLE) {
+            // Abandoning: the unique_ptr destroys the HWND and the CPU surface descriptor.
+            delete windowHandle;
+            return SL_ERROR_INITIALIZATION_FAILED;
+        }
+
+        auto* surfaceData = new VulkanSurfaceData();
+        surfaceData->instance = vkCtx->context.instance;
+        surfaceData->handle = vkSurface;
+        surface->pSurfaceData = surfaceData;
+        surface->parentWindow = windowHandle;
+
+        vkCtx->surface.surface = vkSurface;
+        vkCtx->surface.parentWindow = windowHandle;
+    }
+
+    if (device) {
+        instance->activeLogicalDevice = device;
+    }
+
     instance->windows.push_back(std::move(nativeWindow));
 
     *pOutWindow = windowHandle;
@@ -219,9 +403,33 @@ SL_API slResult slCreateWindow(slWindowInstance instance, slLogicalDevice device
 }
 
 SL_API void slDestroyWindow(slWindow window) {
-    if (window) {
-        delete window;
+    if (!window) {
+        return;
     }
+
+    slWindowInstance instance = window->parentInstance;
+    starlight::Window* internalWindow = window->internalWindow;
+
+    if (internalWindow) {
+        // Destroy the Vulkan surface while its instance is still alive.
+        ReleaseWindowSurface(instance, internalWindow);
+
+        if (instance) {
+            auto& windows = instance->windows;
+            auto it = std::find_if(windows.begin(), windows.end(),
+                [internalWindow](const std::unique_ptr<starlight::Window>& owned) {
+                    return owned.get() == internalWindow;
+                });
+
+            if (it != windows.end()) {
+                windows.erase(it); // Destroys the native window and its CPU surface descriptor
+            }
+        }
+
+        window->internalWindow = nullptr;
+    }
+
+    delete window;
 }
 
 SL_API bool slWindowShouldClose(slWindow window) {
@@ -314,7 +522,7 @@ SL_API slResult slGetPhysicalDeviceProperties(slPhysicalDevice device, slPhysica
 }
 
 SL_API slResult slCreateLogicalDevice(slWindowInstance instance, const slLogicalDeviceDesc* pDeviceDesc, slLogicalDevice* pOutDevice) {
-    if (!g_starlightInstance.initialized || !instance || !pDeviceDesc || !pDeviceDesc->physicalDevice) {
+    if (!g_starlightInstance.initialized || !instance || !pDeviceDesc || !pDeviceDesc->physicalDevice || !pOutDevice) {
         return SL_ERROR_INVALID_PARAMETER;
     }
 
@@ -324,43 +532,74 @@ SL_API slResult slCreateLogicalDevice(slWindowInstance instance, const slLogical
     }
 
     auto* vkGpuData = static_cast<VulkanPhysicalDeviceData*>(pDeviceDesc->physicalDevice->pNativeDeviceHandle);
+    if (!vkGpuData || vkGpuData->handle == VK_NULL_HANDLE) {
+        return SL_ERROR_INVALID_PARAMETER;
+    }
     VkPhysicalDevice physicalDevice = vkGpuData->handle;
 
-    auto* outDevice = new slLogicalDevice_t();
-    outDevice->physicalDevice = pDeviceDesc->physicalDevice;
-    outDevice->dynamicRenderingEnabled = pDeviceDesc->EnableDynamicRendering;
+    // A device that will present to a window cannot function without swapchain support.
+    uint32_t availableExtensionCount = 0;
+    if (vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &availableExtensionCount, nullptr) != VK_SUCCESS) {
+        return SL_ERROR_LOGICAL_DEVICE_CREATION_FAILED;
+    }
 
-    auto* vkDeviceData = new VulkanLogicalDeviceData();
-    outDevice->pDeviceData = vkDeviceData;
+    std::vector<VkExtensionProperties> availableExtensions(availableExtensionCount);
+    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &availableExtensionCount, availableExtensions.data());
+
+    bool swapchainSupported = false;
+    for (const auto& extension : availableExtensions) {
+        if (std::strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+            swapchainSupported = true;
+            break;
+        }
+    }
+
+    if (!swapchainSupported) {
+        return SL_ERROR_LOGICAL_DEVICE_CREATION_FAILED;
+    }
 
     uint32_t queueFamilyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
     std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, queueFamilies.data());
 
+    uint32_t graphicsQueueFamilyIndex = UINT32_MAX;
+    uint32_t presentQueueFamilyIndex = UINT32_MAX;
+    const VkSurfaceKHR surface = vkCtx->surface.surface;
+
     for (uint32_t i = 0; i < queueFamilyCount; ++i) {
-        if (queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-            vkDeviceData->graphicsQueueFamilyIndex = i;
-        }
-        
-        // Check if this queue family supports presentation to our window surface
-        // (Note: This requires a valid surface initialized on the window instance!)
-        VkBool32 presentSupport = VK_FALSE;
-        if (vkCtx->surface.surface != VK_NULL_HANDLE) {
-            vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, vkCtx->surface.surface, &presentSupport);
-        }
-        if (presentSupport) {
-            vkDeviceData->presentQueueFamilyIndex = i;
+        if (graphicsQueueFamilyIndex == UINT32_MAX && (queueFamilies[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            graphicsQueueFamilyIndex = i;
         }
 
-        if (vkDeviceData->graphicsQueueFamilyIndex != 0xFFFFFFFF && vkDeviceData->presentQueueFamilyIndex != 0xFFFFFFFF) {
+        // Presentation support can only be queried once the window has a surface.
+        if (surface != VK_NULL_HANDLE && presentQueueFamilyIndex == UINT32_MAX) {
+            VkBool32 presentSupport = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &presentSupport);
+            if (presentSupport) {
+                presentQueueFamilyIndex = i;
+            }
+        }
+
+        if (graphicsQueueFamilyIndex != UINT32_MAX && presentQueueFamilyIndex != UINT32_MAX) {
             break; // Found matching queues
         }
     }
 
+    if (graphicsQueueFamilyIndex == UINT32_MAX) {
+        return SL_ERROR_LOGICAL_DEVICE_CREATION_FAILED;
+    }
+
+    if (presentQueueFamilyIndex == UINT32_MAX) {
+        // No surface exists yet (the window has not been created), so presentation
+        // support cannot be queried. Assume the graphics family can present; the
+        // swapchain validates this once a surface exists.
+        presentQueueFamilyIndex = graphicsQueueFamilyIndex;
+    }
+
     // Setup queue creation structures
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    std::set<uint32_t> uniqueQueueFamilies = { vkDeviceData->graphicsQueueFamilyIndex, vkDeviceData->presentQueueFamilyIndex };
+    std::set<uint32_t> uniqueQueueFamilies = { graphicsQueueFamilyIndex, presentQueueFamilyIndex };
     float queuePriority = 1.0f;
 
     for (uint32_t queueFamily : uniqueQueueFamilies) {
@@ -371,7 +610,19 @@ SL_API slResult slCreateLogicalDevice(slWindowInstance instance, const slLogical
         queueCreateInfos.push_back(queueCreateInfo);
     }
 
-    // 5. Build Logical Device Configuration
+    // Handle Modern Pathways: Vulkan 1.3 Dynamic Rendering Toggle.
+    // Only enable the feature when the physical device actually supports it,
+    // otherwise device creation would fail with VK_ERROR_FEATURE_NOT_PRESENT.
+    VkPhysicalDeviceDynamicRenderingFeatures dynamicRenderingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    bool dynamicRenderingSupported = false;
+    if (pDeviceDesc->EnableDynamicRendering) {
+        VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features2.pNext = &dynamicRenderingFeatures;
+        vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
+        dynamicRenderingSupported = (dynamicRenderingFeatures.dynamicRendering == VK_TRUE);
+    }
+
+    // Build Logical Device Configuration
     VkDeviceCreateInfo createInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     createInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
     createInfo.pQueueCreateInfos = queueCreateInfos.data();
@@ -381,14 +632,22 @@ SL_API slResult slCreateLogicalDevice(slWindowInstance instance, const slLogical
     createInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
     createInfo.ppEnabledExtensionNames = deviceExtensions.data();
 
-    // Handle Modern Pathways: Vulkan 1.3 Dynamic Rendering Toggle
-    VkPhysicalDeviceDynamicRenderingFeatures dynamicRenderingFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
-    if (pDeviceDesc->EnableDynamicRendering) {
+    if (dynamicRenderingSupported) {
         dynamicRenderingFeatures.dynamicRendering = VK_TRUE;
         createInfo.pNext = &dynamicRenderingFeatures; // Chain modern feature activation rules
     }
 
-    // 6. Instantiate the Hardware Device
+    auto* outDevice = new slLogicalDevice_t();
+    outDevice->physicalDevice = pDeviceDesc->physicalDevice;
+    outDevice->dynamicRenderingEnabled = dynamicRenderingSupported;
+    outDevice->parentInstance = instance;
+
+    auto* vkDeviceData = new VulkanLogicalDeviceData();
+    vkDeviceData->graphicsQueueFamilyIndex = graphicsQueueFamilyIndex;
+    vkDeviceData->presentQueueFamilyIndex = presentQueueFamilyIndex;
+    outDevice->pDeviceData = vkDeviceData;
+
+    // Instantiate the Hardware Device
     if (vkCreateDevice(physicalDevice, &createInfo, nullptr, &vkDeviceData->logicalDevice) != VK_SUCCESS) {
         delete vkDeviceData;
         delete outDevice;
@@ -396,8 +655,15 @@ SL_API slResult slCreateLogicalDevice(slWindowInstance instance, const slLogical
     }
 
     // Cache the execution queues directly for your render cycles
-    vkGetDeviceQueue(vkDeviceData->logicalDevice, vkDeviceData->graphicsQueueFamilyIndex, 0, &vkDeviceData->graphicsQueue);
-    vkGetDeviceQueue(vkDeviceData->logicalDevice, vkDeviceData->presentQueueFamilyIndex, 0, &vkDeviceData->presentQueue);
+    vkGetDeviceQueue(vkDeviceData->logicalDevice, graphicsQueueFamilyIndex, 0, &vkDeviceData->graphicsQueue);
+    vkGetDeviceQueue(vkDeviceData->logicalDevice, presentQueueFamilyIndex, 0, &vkDeviceData->presentQueue);
+
+    // Keep the instance context in sync so other subsystems can find the live device.
+    vkCtx->context.logicalDevice = vkDeviceData->logicalDevice;
+    vkCtx->context.graphicsQueue = vkDeviceData->graphicsQueue;
+    vkCtx->context.presentQueue = vkDeviceData->presentQueue;
+    vkCtx->dynamicRendering = dynamicRenderingSupported;
+    instance->activeLogicalDevice = outDevice;
 
     *pOutDevice = outDevice;
 
@@ -418,6 +684,19 @@ SL_API void slDestroyLogicalDevice(slLogicalDevice device) {
             vkDestroyDevice(vkDeviceData->logicalDevice, nullptr);
         }
 
+        if (device->parentInstance) {
+            auto* vkCtx = static_cast<vkWindowInstanceState*>(device->parentInstance->pApiContext);
+            if (vkCtx && vkCtx->context.logicalDevice == vkDeviceData->logicalDevice) {
+                vkCtx->context.logicalDevice = VK_NULL_HANDLE;
+                vkCtx->context.graphicsQueue = VK_NULL_HANDLE;
+                vkCtx->context.presentQueue = VK_NULL_HANDLE;
+            }
+
+            if (device->parentInstance->activeLogicalDevice == device) {
+                device->parentInstance->activeLogicalDevice = nullptr;
+            }
+        }
+
         delete vkDeviceData;
     }
 
@@ -431,30 +710,51 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
 
     // 1. Unpack our core logical device handles
     auto* vkDeviceData = static_cast<VulkanLogicalDeviceData*>(device->pDeviceData);
-    auto* vkGpuData = static_cast<VulkanPhysicalDeviceData*>(device->physicalDevice->pNativeDeviceHandle);
-    
-    // 2. Safely grab the surface associated with the target window instance
-    // (Assuming the parent instance context tracked the live VkSurfaceKHR)
-    auto* vkWindowInstance = static_cast<vkWindowInstanceState*>(pDesc->targetWindow->parentInstance->pApiContext);
-    VkSurfaceKHR surface = vkWindowInstance->surface.surface;
+    auto* vkGpuData = device->physicalDevice
+        ? static_cast<VulkanPhysicalDeviceData*>(device->physicalDevice->pNativeDeviceHandle)
+        : nullptr;
 
-    if (vkDeviceData->logicalDevice == VK_NULL_HANDLE || surface == VK_NULL_HANDLE) {
+    if (!vkDeviceData || !vkGpuData || vkDeviceData->logicalDevice == VK_NULL_HANDLE) {
+        return SL_ERROR_INVALID_PARAMETER;
+    }
+
+    // 2. Grab the VkSurfaceKHR backing the target window
+    slWindow targetWindow = pDesc->targetWindow;
+    VkSurfaceKHR surface = GetWindowVulkanSurface(targetWindow);
+    if (surface == VK_NULL_HANDLE) {
         return SL_ERROR_WINSTANCE_INVALID_CONTEXT;
     }
 
+    // The device may have been created before the window existed, in which case
+    // its present family was assumed. Verify that the surface is actually presentable.
+    VkBool32 presentSupported = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(vkGpuData->handle, vkDeviceData->presentQueueFamilyIndex, surface, &presentSupported);
+    if (!presentSupported) {
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
+
     // 3. Query Surface Capabilities to choose optimal sizing boundaries
-    VkSurfaceCapabilitiesKHR capabilities;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGpuData->handle, surface, &capabilities);
+    VkSurfaceCapabilitiesKHR capabilities{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vkGpuData->handle, surface, &capabilities) != VK_SUCCESS) {
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
 
     VkExtent2D swapchainExtent = capabilities.currentExtent;
-    // If the system sets extent to 0xFFFFFFFF, it means match the target window coordinates exactly
-    if (swapchainExtent.width == 0xFFFFFFFF) {
-        swapchainExtent.width = std::clamp(pDesc->targetWindow->parentInstance->width, capabilities.minImageExtent.width, capabilities.maxImageExtent.width);
-        swapchainExtent.height = std::clamp(pDesc->targetWindow->parentInstance->height, capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
+    // If the system sets extent to UINT32_MAX, it means match the window coordinates
+    if (swapchainExtent.width == UINT32_MAX || swapchainExtent.height == UINT32_MAX) {
+        uint32_t windowWidth = targetWindow->internalWindow
+            ? targetWindow->internalWindow->GetWidth()
+            : targetWindow->parentInstance->width;
+        uint32_t windowHeight = targetWindow->internalWindow
+            ? targetWindow->internalWindow->GetHeight()
+            : targetWindow->parentInstance->height;
+
+        swapchainExtent.width = std::clamp(windowWidth, capabilities.minImageExtent.width, capabilities.maxImageExtent.width);
+        swapchainExtent.height = std::clamp(windowHeight, capabilities.minImageExtent.height, capabilities.maxImageExtent.height);
     }
 
     // Determine target buffering constraints
-    uint32_t imageCount = pDesc->BufferCount;
+    uint32_t imageCount = pDesc->BufferCount > 0 ? pDesc->BufferCount : capabilities.minImageCount + 1;
     if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount) {
         imageCount = capabilities.maxImageCount;
     }
@@ -462,17 +762,100 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
         imageCount = capabilities.minImageCount;
     }
 
-    // 4. Map Abstract Formats to Vulkan Layout Configurations
-    VkSurfaceFormatKHR surfaceFormat{};
-    surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM; // Match SL_SURFACE_FORMAT_BGRA8_UNORM
-    surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    // 4. Choose the closest supported surface format to the one requested by the window
+    uint32_t formatCount = 0;
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(vkGpuData->handle, surface, &formatCount, nullptr) != VK_SUCCESS || formatCount == 0) {
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
 
-    // Map Present Mode
-    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR; // Standard default VSync
-    if (pDesc->PresentMode == SL_PRESENT_MODE_IMMEDIATE) presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    else if (pDesc->PresentMode == SL_PRESENT_MODE_MAILBOX) presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+    std::vector<VkSurfaceFormatKHR> availableFormats(formatCount);
+    if (vkGetPhysicalDeviceSurfaceFormatsKHR(vkGpuData->handle, surface, &formatCount, availableFormats.data()) != VK_SUCCESS) {
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
 
-    // 5. Populate standard Vulkan Swapchain Creation Structures
+    slWindowSurface surfaceBuffer = targetWindow->internalWindow
+        ? targetWindow->internalWindow->GetSurfaceBuffer()
+        : nullptr;
+
+    const slSurfaceFormat requestedFormat = surfaceBuffer ? surfaceBuffer->format : SL_SURFACE_FORMAT_BGRA8_UNORM;
+    const slColorSpace requestedColorSpace = surfaceBuffer ? surfaceBuffer->colorSpace : SL_COLOR_SPACE_SRGB_NONLINEAR;
+
+    const VkFormat desiredFormat = ToVkFormat(requestedFormat);
+    const VkColorSpaceKHR desiredColorSpace = ToVkColorSpace(requestedColorSpace);
+
+    VkSurfaceFormatKHR surfaceFormat = availableFormats[0];
+    bool formatFound = false;
+
+    // Exact match first
+    for (const auto& available : availableFormats) {
+        if (available.format == desiredFormat && available.colorSpace == desiredColorSpace) {
+            surfaceFormat = available;
+            formatFound = true;
+            break;
+        }
+    }
+
+    // Same format, standard sRGB: what virtually every Windows surface supports
+    if (!formatFound) {
+        for (const auto& available : availableFormats) {
+            if ((available.format == desiredFormat || available.format == VK_FORMAT_UNDEFINED) &&
+                available.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                surfaceFormat = available;
+                formatFound = true;
+                break;
+            }
+        }
+    }
+
+    // Same format, any color space
+    if (!formatFound) {
+        for (const auto& available : availableFormats) {
+            if (available.format == desiredFormat || available.format == VK_FORMAT_UNDEFINED) {
+                surfaceFormat = available;
+                formatFound = true;
+                break;
+            }
+        }
+    }
+
+    // VK_FORMAT_UNDEFINED means the surface accepts any format
+    if (surfaceFormat.format == VK_FORMAT_UNDEFINED) {
+        surfaceFormat.format = desiredFormat;
+    }
+
+    // 5. Select a supported present mode, falling back to FIFO (always supported)
+    VkPresentModeKHR presentMode = ToVkPresentMode(pDesc->PresentMode);
+    uint32_t presentModeCount = 0;
+    if (vkGetPhysicalDeviceSurfacePresentModesKHR(vkGpuData->handle, surface, &presentModeCount, nullptr) == VK_SUCCESS &&
+        presentModeCount > 0) {
+        std::vector<VkPresentModeKHR> availablePresentModes(presentModeCount);
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(vkGpuData->handle, surface, &presentModeCount, availablePresentModes.data()) == VK_SUCCESS) {
+            if (std::find(availablePresentModes.begin(), availablePresentModes.end(), presentMode) == availablePresentModes.end()) {
+                presentMode = VK_PRESENT_MODE_FIFO_KHR;
+            }
+        }
+    } else {
+        presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    }
+
+    // 6. Pick a composite alpha mode the surface supports
+    VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if (!(capabilities.supportedCompositeAlpha & compositeAlpha)) {
+        const VkCompositeAlphaFlagBitsKHR candidates[] = {
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+        };
+
+        for (VkCompositeAlphaFlagBitsKHR candidate : candidates) {
+            if (capabilities.supportedCompositeAlpha & candidate) {
+                compositeAlpha = candidate;
+                break;
+            }
+        }
+    }
+
+    // 7. Populate standard Vulkan Swapchain Creation Structures
     VkSwapchainCreateInfoKHR createInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     createInfo.surface = surface;
     createInfo.minImageCount = imageCount;
@@ -481,6 +864,9 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
     createInfo.imageExtent = swapchainExtent;
     createInfo.imageArrayLayers = 1;
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+        createInfo.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
 
     // Handle concurrent execution if presentation and graphics queues differ
     uint32_t queueFamilyIndices[] = { vkDeviceData->graphicsQueueFamilyIndex, vkDeviceData->presentQueueFamilyIndex };
@@ -493,17 +879,26 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
     }
 
     createInfo.preTransform = capabilities.currentTransform;
-    createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    createInfo.compositeAlpha = compositeAlpha;
     createInfo.presentMode = presentMode;
     createInfo.clipped = VK_TRUE;
+    createInfo.oldSwapchain = VK_NULL_HANDLE;
 
-    // 6. Allocate our wrapper node
+    // 8. Allocate our wrapper node
     auto* outSwapchain = new slSwapchain_t();
-    outSwapchain->targetWindow = pDesc->targetWindow;
+    outSwapchain->targetWindow = targetWindow;
     outSwapchain->width = swapchainExtent.width;
     outSwapchain->height = swapchainExtent.height;
-    
+    outSwapchain->format = FromVkFormat(surfaceFormat.format);
+    outSwapchain->colorSpace = requestedColorSpace;
+
     auto* vkSwapchainData = new VulkanSwapchainData();
+    vkSwapchainData->logicalDevice = vkDeviceData->logicalDevice;
+    vkSwapchainData->format = surfaceFormat.format;
+    vkSwapchainData->colorSpace = surfaceFormat.colorSpace;
+    vkSwapchainData->extent = swapchainExtent;
+    vkSwapchainData->presentMode = presentMode;
+    vkSwapchainData->imageCount = imageCount;
     outSwapchain->pSwapchainData = vkSwapchainData;
 
     if (vkCreateSwapchainKHR(vkDeviceData->logicalDevice, &createInfo, nullptr, &vkSwapchainData->handle) != VK_SUCCESS) {
@@ -512,13 +907,29 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
         return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
     }
 
-    // 7. Extract the Swapchain Image Views
+    // 9. Extract the Swapchain Images
     uint32_t actualImageCount = 0;
-    vkGetSwapchainImagesKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, &actualImageCount, nullptr);
-    vkSwapchainData->images.resize(actualImageCount);
-    vkGetSwapchainImagesKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, &actualImageCount, vkSwapchainData->images.data());
+    if (vkGetSwapchainImagesKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, &actualImageCount, nullptr) != VK_SUCCESS ||
+        actualImageCount == 0) {
+        vkDestroySwapchainKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, nullptr);
+        delete vkSwapchainData;
+        delete outSwapchain;
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
 
-    vkSwapchainData->imageViews.resize(actualImageCount);
+    vkSwapchainData->images.resize(actualImageCount);
+    if (vkGetSwapchainImagesKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, &actualImageCount, vkSwapchainData->images.data()) != VK_SUCCESS) {
+        vkDestroySwapchainKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, nullptr);
+        delete vkSwapchainData;
+        delete outSwapchain;
+        return SL_ERROR_SWAPCHAIN_CREATION_FAILED;
+    }
+
+    vkSwapchainData->imageCount = actualImageCount;
+    vkSwapchainData->images.resize(actualImageCount);
+
+    // 10. Create an image view for every swapchain image
+    vkSwapchainData->imageViews.assign(actualImageCount, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < actualImageCount; ++i) {
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         viewInfo.image = vkSwapchainData->images[i];
@@ -535,6 +946,15 @@ SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc*
         viewInfo.subresourceRange.layerCount = 1;
 
         if (vkCreateImageView(vkDeviceData->logicalDevice, &viewInfo, nullptr, &vkSwapchainData->imageViews[i]) != VK_SUCCESS) {
+            for (VkImageView view : vkSwapchainData->imageViews) {
+                if (view != VK_NULL_HANDLE) {
+                    vkDestroyImageView(vkDeviceData->logicalDevice, view, nullptr);
+                }
+            }
+
+            vkDestroySwapchainKHR(vkDeviceData->logicalDevice, vkSwapchainData->handle, nullptr);
+            delete vkSwapchainData;
+            delete outSwapchain;
             return SL_ERROR_IMAGE_VIEW_CREATION_FAILED;
         }
     }
@@ -550,34 +970,31 @@ SL_API void slDestroySwapchain(slSwapchain swapchain) {
 
     if (swapchain->pSwapchainData) {
         auto* vkSwapData = static_cast<VulkanSwapchainData*>(swapchain->pSwapchainData);
-        
-        if (swapchain->targetWindow && swapchain->targetWindow->parentInstance) {
-            auto* vkCtx = static_cast<vkWindowInstanceState*>(swapchain->targetWindow->parentInstance->pApiContext);
-            VkDevice logicalDevice = vkCtx->context.logicalDevice; 
+        VkDevice logicalDevice = vkSwapData->logicalDevice;
 
-            if (logicalDevice != VK_NULL_HANDLE) {
-                // Destroy the created framebuffers (if legacy route compiled them)
-                for (VkFramebuffer framebuffer : vkSwapData->framebuffers) {
-                    if (framebuffer != VK_NULL_HANDLE) {
-                        vkDestroyFramebuffer(logicalDevice, framebuffer, nullptr);
-                    }
+        if (logicalDevice != VK_NULL_HANDLE) {
+            // Destroy the created framebuffers (if legacy route compiled them)
+            for (VkFramebuffer framebuffer : vkSwapData->framebuffers) {
+                if (framebuffer != VK_NULL_HANDLE) {
+                    vkDestroyFramebuffer(logicalDevice, framebuffer, nullptr);
                 }
-                
-                // Destroy the concrete Image Views
-                for (VkImageView view : vkSwapData->imageViews) {
-                    if (view != VK_NULL_HANDLE) {
-                        vkDestroyImageView(logicalDevice, view, nullptr);
-                    }
-                }
+            }
 
-                // Destroy the primary Swapchain handle itself
-                if (vkSwapData->handle != VK_NULL_HANDLE) {
-                    vkDestroySwapchainKHR(logicalDevice, vkSwapData->handle, nullptr);
+            // Destroy the concrete Image Views
+            for (VkImageView view : vkSwapData->imageViews) {
+                if (view != VK_NULL_HANDLE) {
+                    vkDestroyImageView(logicalDevice, view, nullptr);
                 }
+            }
+
+            // Destroy the primary Swapchain handle itself
+            if (vkSwapData->handle != VK_NULL_HANDLE) {
+                vkDestroySwapchainKHR(logicalDevice, vkSwapData->handle, nullptr);
             }
         }
 
         delete vkSwapData;
+        swapchain->pSwapchainData = nullptr;
     }
 
     delete swapchain;

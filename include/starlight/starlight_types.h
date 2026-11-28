@@ -148,10 +148,11 @@ typedef struct slVulkanInfo {
      * @brief Whether Starlight should add the extensions required to create
      *        a surface for its window system.
      *
-     * Set this to @c true when Starlight owns surface setup. Set it to @c false
-     * when the application manages the required window extensions itself.
+     * Defaults to @c true, which is what a standard windowed application wants.
+     * Set it to @c false when the application manages the required window
+     * extensions itself.
      */
-    bool IncludeStarlightWindowExtensions;
+    bool IncludeStarlightWindowExtensions = true;
 } slVulkanInfo;
 
 typedef struct slSwapchainExtensions {

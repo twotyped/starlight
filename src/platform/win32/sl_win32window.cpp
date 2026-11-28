@@ -1,7 +1,26 @@
 #include "sl_win32window.hpp"
 
+#include <vulkan/vulkan_win32.h>
+
 namespace starlight
 {
+
+VkSurfaceKHR CreateVulkanSurface(VkInstance instance, void* nativeWindowHandle) {
+    if (instance == VK_NULL_HANDLE || !nativeWindowHandle) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkWin32SurfaceCreateInfoKHR createInfo{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    createInfo.hinstance = GetModuleHandleA(nullptr);
+    createInfo.hwnd = static_cast<HWND>(nativeWindowHandle);
+
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (vkCreateWin32SurfaceKHR(instance, &createInfo, nullptr, &surface) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    return surface;
+}
 
 Win32Window::Win32Window() = default;
 

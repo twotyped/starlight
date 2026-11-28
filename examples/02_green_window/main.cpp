@@ -34,6 +34,7 @@ int main() {
     instanceDesc.ResizableWindow = false;
 
     instanceDesc.graphicsApi = SL_GRAPHICS_API_VULKAN;
+    instanceDesc.vk.IncludeStarlightWindowExtensions = true; // Lets Starlight enable VK_KHR_surface/VK_KHR_win32_surface for us.
 
     slWindowInstance instance;
     slCreateWindowInstance(&instanceDesc, &instance);
@@ -84,22 +85,31 @@ int main() {
         return -1;
     }
 
-    // slSwapchainDesc swapchainDesc{SL_STRUCT_TYPE_SWAPCHAIN_DESC};
-    // swapchainDesc.targetWindow = window;
-    // swapchainDesc.BufferCount = 2;
-    // swapchainDesc.PresentMode = SL_PRESENT_MODE_VSYNC;
+    slSwapchainDesc swapchainDesc{SL_STRUCT_TYPE_SWAPCHAIN_DESC};
+    swapchainDesc.targetWindow = window;
+    swapchainDesc.BufferCount = 2;
+    swapchainDesc.PresentMode = SL_PRESENT_MODE_VSYNC;
 
-    // slSwapchain swapchain;
-    // if (slCreateSwapchain(device, &swapchainDesc, &swapchain) != SL_SUCCESS) {
-    //     std::cerr << "Failed to create Starlight swapchain and bind it to target window.\n";
-    //     return -1;
-    // }
+    slSwapchain swapchain{nullptr};
+    if (slCreateSwapchain(device, &swapchainDesc, &swapchain) != SL_SUCCESS) {
+        std::cerr << "Failed to create Starlight swapchain and bind it to target window.\n";
+        slDestroyWindow(window);
+        slDestroyLogicalDevice(device);
+        slDestroyWindowInstance(instance);
+        slShutdown();
+        return -1;
+    }
+
+    std::cout << "Created swapchain for the target window." << std::endl;
 
     while (!slWindowShouldClose(window)) {
         slPollEvents();
     }
 
+    slDestroySwapchain(swapchain);
+    slDestroyLogicalDevice(device);
     slDestroyWindow(window);
+    slDestroyWindowInstance(instance);
     slShutdown();
 
     return 0;

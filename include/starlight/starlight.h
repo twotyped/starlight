@@ -51,10 +51,9 @@ SL_API slResult slEnumeratePhysicalDevices(slWindowInstance instance, uint32_t* 
 SL_API slResult slGetPhysicalDeviceProperties(slPhysicalDevice device, slPhysicalDeviceProperties* pProperties);
 
 /**
- * @brief Configures a logical device and swapchain configuration handle (deferred creation).
+ * @brief Configures a logical device handle.
  * @param instance The active window instance.
- * @param pDeviceDesc Configuration descriptor for selecting physical devices and logical queues.
- * @param pSwapchainDesc Swapchain configuration descriptor.
+ * @param pDeviceDesc Configuration descriptor for selecting the physical device and logical queues.
  * @param pOutDevice Pointer to receive the allocated slLogicalDevice handle.
  * @return SL_SUCCESS on success, or slResult error code.
  */
@@ -76,8 +75,8 @@ SL_API void slDestroyLogicalDevice(slLogicalDevice device);
 SL_API slResult slCreateSwapchain(slLogicalDevice device, const slSwapchainDesc* pDesc, slSwapchain* pOutSwapchain);
 
 /**
- * @brief Destroys a swpchain handle.
- * @param device The swapchain to destroy.
+ * @brief Destroys a swapchain handle.
+ * @param swapchain The swapchain to destroy.
  */
 SL_API void slDestroySwapchain(slSwapchain swapchain);
 

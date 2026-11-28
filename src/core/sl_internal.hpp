@@ -62,9 +62,10 @@ struct slPhysicalDevice_t {
 
 struct slLogicalDevice_t {
     slPhysicalDevice physicalDevice{nullptr};
+    slWindowInstance parentInstance{nullptr};
     bool dynamicRenderingEnabled{false};
 
-    void* pDeviceData{nullptr}; 
+    void* pDeviceData{nullptr};
 };
 
 struct slSwapchain_t {

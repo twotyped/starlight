@@ -5,10 +5,20 @@
 #endif
 #include <windows.h>
 
+#include <vulkan/vulkan.h>
+
 #include "core/sl_window.hpp"
 
 namespace starlight
 {
+
+/**
+ * @brief Creates a VkSurfaceKHR for a Win32 window.
+ * @param instance The Vulkan instance that must have VK_KHR_surface and VK_KHR_win32_surface enabled.
+ * @param nativeWindowHandle The HWND of the window, as returned by Window::GetNativeHandle().
+ * @return The created surface, or VK_NULL_HANDLE on failure.
+ */
+VkSurfaceKHR CreateVulkanSurface(VkInstance instance, void* nativeWindowHandle);
 
 class Win32Window : public Window {
 public:
